@@ -129,3 +129,27 @@ SVG_ATTR_FIX = {
 # Used for fragments that do not have a tag
 # to assume that text is inside this element.
 DEFAULT_NORMAL_TEXT_ELEMENT = "div"
+
+
+def _char_range(first: int, last: int) -> frozenset[str]:
+    """Return every character from `first` to `last`, inclusive."""
+    return frozenset(chr(code_point) for code_point in range(first, last + 1))
+
+
+# See https://infra.spec.whatwg.org/#control
+_CONTROLS = _char_range(0x00, 0x1F) | _char_range(0x7F, 0x9F)
+
+# See https://infra.spec.whatwg.org/#noncharacter
+# These are U+FDD0 to U+FDEF, plus the last two code points of each of
+# Unicode's 17 planes: U+FFFE, U+FFFF, U+1FFFE, U+1FFFF, ..., U+10FFFF.
+_NONCHARACTERS = _char_range(0xFDD0, 0xFDEF) | frozenset(
+    chr(plane * 0x10000 + offset) for plane in range(17) for offset in (0xFFFE, 0xFFFF)
+)
+
+# See https://html.spec.whatwg.org/multipage/syntax.html#attributes-2
+_INVALID_ATTR_NAME_CHARS = _CONTROLS | _NONCHARACTERS | frozenset(" \"'>/=")
+
+
+def is_valid_attr_name(name: str) -> bool:
+    """Return whether the HTML spec allows `name` as an attribute name."""
+    return name != "" and _INVALID_ATTR_NAME_CHARS.isdisjoint(name)
