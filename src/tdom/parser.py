@@ -203,6 +203,7 @@ def make_error_helper(parser: TemplateParser) -> ParsingErrorHelper:
     """
     return ParsingErrorHelper(
         reader=SourceReader(template=parser.get_source().template),
+        tcomponent_children=parser.tcomponent_children.copy(),
         sinfo_table=parser.sinfo_table.copy(),
     )
 
@@ -223,6 +224,9 @@ class ParsingErrorHelper:
     reader: SourceReader
     """ Used to read original template fragments and/or interpolation values. """
 
+    tcomponent_children: dict[TComponent, list[TNode]]
+    """ Preserved tcomponent children, copied from parser. """
+
     sinfo_table: dict[PartPosition, TagSourceInfo]
     """ Source info mapping, copied from parser. """
 
@@ -238,9 +242,14 @@ class ParsingErrorHelper:
         )
         endtag_repr = self.reader.ref_to_repr(endtag_ref)
         endtag_pos_msg = self.reader.make_template_pos_msg(endtag_pos)
-        return ParsingError(
+        e = ParsingError(
             f"Mismatched closing tag </{endtag_repr}> at {endtag_pos_msg} for {starttag_repr} at {starttag_pos_msg}."
         )
+        if self.has_ambiguous_forward_slash(starttag_sinfo):
+            e.add_note(
+                f'Did you mean to quote the last attribute or put a space before "/>" for "{starttag_repr}" at {starttag_pos_msg}?'
+            )
+        return e
 
     def make_malformed_endtag_error(
         self, endtag_ref: TemplateRef, endtag_pos: PartPosition
@@ -260,18 +269,151 @@ class ParsingErrorHelper:
             f"Unexpected closing tag </{endtag_repr}> with no open tag, {endtag_pos_msg}."
         )
 
-    def make_unclosed_starttag_error(self, parent: OpenTag):
+    def make_unclosed_starttag_error(self, parent: OpenTElement | OpenTComponent):
         starttag_repr = self.reader.span_to_repr(parent.sinfo.starttag_span)
         pos_msg = self.reader.make_template_pos_msg(parent.source_pos)
-        return ParsingError(
+        e = ParsingError(
             f"Invalid HTML structure: unclosed tag {starttag_repr} at {pos_msg}."
         )
+        self.run_unclosed_ambiguous_slash_checks(parent, e)
+        return e
+
+    def get_closed_tcomps(self, root: OpenTComponent) -> list[TComponent]:
+        """
+        Get TComponents that were closed during parsing starting from `root`.
+
+        TComponents should be returned in the order they were closed:
+        from first closed to last closed.
+
+        @NOTE: The root is an `OpenTComponent` but its `children` are `TNode`s.
+        """
+        tcomps = []
+        nodes = list(root.children)
+        while nodes:
+            node = nodes.pop()
+            if isinstance(node, TComponent):
+                tcomps.append(node)
+                children = self.tcomponent_children.get(node, [])
+                nodes.extend(children)
+            elif isinstance(node, TElement):
+                nodes.extend(node.children)
+        return tcomps
+
+    def has_ambiguous_forward_slash(
+        self, sinfo: OpenTagSourceInfo | TagSourceInfo
+    ) -> bool:
+        """
+        Detect when an unquoted attribute value consumes a trailing "/" that
+        *might* have been meant to attempt to self-close a tag, ie. "/>".
+
+        This can come up with literal values or values with interpolations.
+
+        Such as "<div title=test/>" or "<{Component} title=test/>".
+
+        Or more often "<{Component} title={title}/>" which should be corrected
+        with "<{Component} title={title} />".
+        """
+        return (
+            self.reader.span_to_template(sinfo.starttag_span)
+            .strings[-1]
+            .endswith("/>")  # ends with trailing slash
+            and not sinfo.startend  # but was not parsed as startend
+        )
+
+    def run_unclosed_ambiguous_slash_checks(
+        self, parent: OpenTag, e: ParsingError
+    ) -> None:
+        """
+        Check for cases where "self-closing" was attempted
+        but was consumed by an unquoted attribute.
+
+        @NOTE: Notes may be added to the exception `e`.
+
+        @NOTE: May inspect value of one of `template.interpolations`.
+        """
+        if self.has_ambiguous_forward_slash(parent.sinfo):
+            # Root element or component case
+            #
+            # The parent tag itself, element or component, might have meant to be self-closed.
+            #
+            # Ex: t"<{C1} attr={value}/>"
+            # Ex: t"<div attr={value}/>"
+            starttag_repr = self.reader.span_to_repr(parent.sinfo.starttag_span)
+            pos_msg = self.reader.make_template_pos_msg(parent.source_pos)
+            e.add_note(
+                f'Did you mean to quote the last attribute or put a space before "/>" for {starttag_repr!r} at {pos_msg}?'
+            )
+        elif isinstance(parent, OpenTElement):
+            # Nested element case
+            #
+            # An element nested in an element with the same tag names was
+            # meant to be self-closed but accidentally closed the outer element.
+            #
+            # Ex: t"<div><div attr={value}/></div>"
+            #
+            children = parent.children[:]
+            while children:
+                child = children.pop(0)
+                if isinstance(child, TElement) and child.tag == parent.tag:
+                    sinfo = (
+                        self.sinfo_table.get(child.source_pos)
+                        if child.source_pos is not None
+                        else None
+                    )
+                    if sinfo and self.has_ambiguous_forward_slash(sinfo):
+                        full_starttag_repr = self.reader.span_to_repr(
+                            sinfo.starttag_span
+                        )
+                        e.add_note(
+                            f'Did you mean to quote the last attribute or put a space before "/>" for {full_starttag_repr!r}?'
+                        )
+                    children.extend(child.children)
+        elif isinstance(parent, OpenTComponent):
+            # Nested components case
+            #
+            # This is more complicated than the element case because the
+            # component values cannot be inspected until an error occurs
+            # which delays detection of the original error.
+            #
+            # Ex: t"<{C2}><{C1} attr=/></{C2}>"
+            # .... /C2 closes C1, C2 appear unclosed
+            # Ex: t"<{C3}><{C2}><{C1} attr=/></{C2}></{C3}>"
+            # .... /C2 closes C1, /C3 closed C2, C3 appears unclosed
+            for comp in reversed(self.get_closed_tcomps(parent)):
+                if (
+                    comp.end_i_index is not None
+                    and comp.start_i_index != comp.end_i_index
+                    and self.reader.template.interpolations[comp.start_i_index].value
+                    != self.reader.template.interpolations[comp.end_i_index].value
+                ):
+                    starttag_repr = self.reader.make_interpolation_repr(
+                        comp.start_i_index
+                    )
+                    endtag_repr = self.reader.make_interpolation_repr(comp.end_i_index)
+                    e.add_note(
+                        f"Component start tag, <{starttag_repr} ...>, and end tag, </{endtag_repr}>, have values that do not match."
+                    )
+                    sinfo = (
+                        self.sinfo_table.get(comp.source_pos)
+                        if comp.source_pos is not None
+                        else None
+                    )
+                    if sinfo and self.has_ambiguous_forward_slash(sinfo):
+                        full_starttag_repr = self.reader.span_to_repr(
+                            sinfo.starttag_span
+                        )
+                        e.add_note(
+                            f'Did you mean to quote the last attribute or put a space before "/>" for {full_starttag_repr!r}?'
+                        )
 
 
 class TemplateParser(HTMLParser):
     root: OpenTFragment
     stack: list[OpenTag]
     source: SourceTracker | None
+
+    tcomponent_children: dict[TComponent, list[TNode]]
+    "List of children for each finished tcomponent, stored at closing. "
 
     sinfo_table: dict[PartPosition, TagSourceInfo]
     """Tags with more source info than just a position are tracked in this mapping."""
@@ -433,6 +575,7 @@ class TemplateParser(HTMLParser):
                 attrs=attrs,
                 source_pos=source_pos,
                 sinfo=sinfo,
+                children=children,
             ):
                 children_span = (
                     TemplateSpan(start=children_start, stop=endtag_pos)
@@ -440,13 +583,18 @@ class TemplateParser(HTMLParser):
                     else None
                 )
                 self.sinfo_table[source_pos] = sinfo.close(endtag_pos=endtag_pos)
-                return TComponent(
+                tnode = TComponent(
                     start_i_index=start_i_index,
                     end_i_index=endtag_i_index,
                     children_span=children_span,
                     attrs=attrs,
                     source_pos=source_pos,
                 )
+                # Save children for introspection after some parsing errors otherwise
+                # they are discarded since we extract the children_span in the processor
+                # for the components.
+                self.tcomponent_children[tnode] = children
+                return tnode
 
     def validate_end_tag(self, tag: str, open_tag: OpenTag) -> int | None:
         """Validate that closing tag matches open tag. Return component end index if applicable."""
@@ -569,6 +717,7 @@ class TemplateParser(HTMLParser):
         self.stack = []
         self.source = None
         self.sinfo_table = {}
+        self.tcomponent_children = {}
 
     def close(self) -> None:
         super().close()

@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from string.templatelib import Interpolation, Template
 
 import pytest
@@ -898,3 +899,111 @@ class TestSourceInfo:
         ttree = TemplateParser.parse(t"<!doctype html>ABC")
         sinfo_table = ttree.unpack_sinfo_table()
         assert not sinfo_table
+
+
+def _assert_note_matches(notes: Iterable[str], prefix: str) -> None:
+    assert any(note for note in notes if note.startswith(prefix)), tuple(notes)
+
+
+class TestFailedSelfClose:
+    def test_component(self):
+        def get_t():
+            def C1(children: Template, attr: int) -> Template:
+                return children
+
+            return t"<{C1} attr={42}/>"
+
+        with pytest.raises(
+            ParsingError, match="Invalid HTML structure: unclosed tag"
+        ) as exc_info:
+            _ = TemplateParser.parse(get_t())
+        _assert_note_matches(
+            exc_info.value.__notes__,
+            'Did you mean to quote the last attribute or put a space before "/>"',
+        )
+
+    def test_element(self):
+        with pytest.raises(
+            ParsingError, match="Invalid HTML structure: unclosed tag"
+        ) as exc_info:
+            _ = TemplateParser.parse(t"<div attr={42}/>")
+        _assert_note_matches(
+            exc_info.value.__notes__,
+            'Did you mean to quote the last attribute or put a space before "/>"',
+        )
+
+    def test_element_just_slash(self):
+        with pytest.raises(
+            ParsingError, match="Invalid HTML structure: unclosed tag"
+        ) as exc_info:
+            _ = TemplateParser.parse(t"<div attr=/>")
+        _assert_note_matches(
+            exc_info.value.__notes__,
+            'Did you mean to quote the last attribute or put a space before "/>"',
+        )
+
+    def test_nested_element(self):
+        # last /div closes inner div, initial div unclosed!
+        with pytest.raises(
+            ParsingError, match="Invalid HTML structure: unclosed tag"
+        ) as exc_info:
+            _ = TemplateParser.parse(t"<div><div attr={42}/></div>")
+        _assert_note_matches(
+            exc_info.value.__notes__,
+            'Did you mean to quote the last attribute or put a space before "/>"',
+        )
+
+    def test_nested_component(self):
+        # /c1 closes c2, /c2 unclosed!
+        def get_t():
+            def C1(children: Template, attr: int) -> Template:
+                return children
+
+            def C2(children: Template) -> Template:
+                return children
+
+            return t"<{C2}><{C1} attr={42}/></{C2}>"
+
+        with pytest.raises(
+            ParsingError, match="Invalid HTML structure: unclosed tag"
+        ) as exc_info:
+            _ = TemplateParser.parse(get_t())
+        _assert_note_matches(
+            exc_info.value.__notes__,
+            'Did you mean to quote the last attribute or put a space before "/>"',
+        )
+        _assert_note_matches(
+            exc_info.value.__notes__,
+            prefix="Component start tag, <{C1} ...>, and end tag, </{C2}>, have values that do not match",
+        )
+
+    def test_double_nested_component(self):
+        # /c2 closes c1, /c3 closed c2, c3 unclosed!
+        def get_t():
+            def C1(children: Template, attr: int) -> Template:
+                return children
+
+            def C2(children: Template) -> Template:
+                return children
+
+            def C3(children: Template) -> Template:
+                return children
+
+            return t"<{C3}><{C2}><{C1} attr={42}/></{C2}></{C3}>"
+
+        with pytest.raises(
+            ParsingError, match="Invalid HTML structure: unclosed tag"
+        ) as exc_info:
+            _ = TemplateParser.parse(get_t())
+        _assert_note_matches(
+            exc_info.value.__notes__,
+            'Did you mean to quote the last attribute or put a space before "/>"',
+        )
+        _assert_note_matches(
+            exc_info.value.__notes__,
+            prefix="Component start tag, <{C1} ...>, and end tag, </{C2}>, have values that do not match",
+        )
+        _assert_note_matches(
+            exc_info.value.__notes__,
+            prefix="Component start tag, <{C2} ...>, and end tag, </{C3}>, have values that do not match",
+        )
